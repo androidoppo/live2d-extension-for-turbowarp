@@ -1,6 +1,6 @@
 /**
  * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
- * Version: 1.2.0 (再描画要求の追加 / blit検証+readPixelsフォールバック / コンテキストロスト対応)
+ * Version: 1.2.1 (最重要修正: drawableID参照誤り — skinがスプライトに割り当てられず表示されない問題 / メニューを全モデル統合に変更)
  *
  * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
  * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
@@ -31,7 +31,7 @@
 
   /* ==================== 定数 ==================== */
 
-  const EXT_VERSION = '1.2.0';
+  const EXT_VERSION = '1.2.1';
 
   // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
   const CDN_URLS = {
@@ -228,7 +228,7 @@
         }
         // コスチューム切替等で奪われた場合に備え、毎フレーム再割当てする
         if (typeof r.updateDrawableSkinId === 'function') {
-          r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+          r.updateDrawableSkinId(drawableIdOf(st), st.skinId);
         }
         // Scratch側のステージ再描画を要求する (重要):
         // 拡張機能からのBitmapSkin更新はScratchのブロック実行外なので、
@@ -251,6 +251,17 @@
       const rt = Scratch.vm && Scratch.vm.runtime;
       if (rt && typeof rt.requestRedraw === 'function') rt.requestRedraw();
     } catch (e) { /* noop */ }
+  }
+
+  // RenderedTargetのdrawableIDを取得する。
+  // 重要: Scratch-vmのRenderedTargetは drawableID (大文字ID) を持つ。
+  // 小文字の drawableId は存在しないため undefined になり、skinが
+  // スプライトに割り当てられず「読み込んだのに表示されない」原因になる。
+  function drawableIdOf(st) {
+    const tgt = st && st.target;
+    if (!tgt) return undefined;
+    if (typeof tgt.drawableID === 'number') return tgt.drawableID;
+    return tgt.drawableId; // 将来の仕様変更に備えたフォールバック
   }
 
   // WebGL描画結果を2D canvasへ転写する (BitmapSkinに渡す用)。
@@ -538,22 +549,31 @@
       return st || null;
     }
 
-    _menuMotionGroups() {
-      const st = activeState;
-      if (st && st.motionGroups.length) return st.motionGroups.slice();
+    // メニューは「全てのスプライトで読み込まれているモデル」の項目を統合して表示する。
+    // メニューは拡張機能全体で共通のため、スプライト別の出し分けは不可能。
+    // 最後に読み込んだモデルだけを表示すると、複数のモデルを読み込んだ場合に
+    // 「他のスプライトのモデルの項目」が表示され、実行時に「存在しません」エラーになる。
+    _collectAllMenus(getter) {
+      const out = [];
+      const pushAll = (st) => {
+        if (st) for (const item of getter(st)) if (out.indexOf(item) === -1) out.push(item);
+      };
+      for (const st of states.values()) pushAll(st);
+      pushAll(activeState);
+      if (out.length) return out;
       return [t('(モデル未読み込み)', '(no model loaded)')];
+    }
+
+    _menuMotionGroups() {
+      return this._collectAllMenus((st) => st.motionGroups || []);
     }
 
     _menuExpressions() {
-      const st = activeState;
-      if (st && st.expressions.length) return st.expressions.slice();
-      return [t('(モデル未読み込み)', '(no model loaded)')];
+      return this._collectAllMenus((st) => st.expressions || []);
     }
 
     _menuParams() {
-      const st = activeState;
-      if (st && st.paramIds.length) return st.paramIds.slice();
-      return [t('(モデル未読み込み)', '(no model loaded)')];
+      return this._collectAllMenus((st) => st.paramIds || []);
     }
 
     _hasPlaceholder(v) {
@@ -667,7 +687,7 @@
       blitToCopyCanvas(st);
       st.skinId = r.createBitmapSkin(st.copyCanvas, 1, [st.size / 2, st.size / 2]);
       if (typeof r.updateDrawableSkinId === 'function') {
-        r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+        r.updateDrawableSkinId(drawableIdOf(st), st.skinId);
       }
       requestStageRedraw();
     }
@@ -1022,7 +1042,8 @@
       const settings = st.model.internalModel.settings;
       const defs = settings.motions && settings.motions[group];
       if (!defs || !defs.length) {
-        setLastError(t('モーショングループ「' + group + '」がモデルに存在しません。', 'Motion group "' + group + '" does not exist in the model.'));
+        setLastError(t('モーショングループ「' + group + '」がこのスプライトのモデルに存在しません。複数のモデルを読み込んでいる場合、メニューには他のスプライトのモデルの項目も表示されるため、ブロックを実行するスプライトを確認してください。',
+          'Motion group "' + group + '" does not exist in this sprite\'s model. When multiple models are loaded, the menu may show items from other sprites\' models.'));
         return;
       }
       // 同一グループ内のモーションはランダム選択 (仕様書 6.3)
@@ -1151,7 +1172,7 @@
       blitToCopyCanvas(st);
       st.skinId = r.createBitmapSkin(st.copyCanvas, 1, [n / 2, n / 2]);
       if (typeof r.updateDrawableSkinId === 'function') {
-        r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+        r.updateDrawableSkinId(drawableIdOf(st), st.skinId);
       }
       this._autofit(st, st.target);
     }
