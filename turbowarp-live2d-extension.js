@@ -1,6 +1,6 @@
 /**
  * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
- * Version: 1.0.1 (ZIP読込・サンプルURL・iPad対応を修正)
+ * Version: 1.1.0 (Core 5.1 互換修正・iPad で確実に開けるファイル選択ダイアログ)
  *
  * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
  * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
@@ -31,7 +31,7 @@
 
   /* ==================== 定数 ==================== */
 
-  const EXT_VERSION = '1.0.0';
+  const EXT_VERSION = '1.1.0';
 
   // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
   const CDN_URLS = {
@@ -471,18 +471,39 @@
 
     _buildParams(st) {
       // モデルが定義する全パラメータのIDと値域を収集 (仕様書 6.4)
+      // 注意: pixi-live2d-display 0.4.0 同梱の CubismModel ラッパには
+      // getParameterId(index) が存在しない (Core 5.1 では特にエラーになる)。
+      // 生の Core モデル (getModel().parameters) の配列を直接参照する。
+      // これは Cubism 4 / 5 どちらの Core でも共通の構造。
       const core = st.model.internalModel.coreModel;
       const params = {};
       const ids = [];
-      const count = core.getParameterCount();
-      for (let i = 0; i < count; i++) {
-        const id = core.getParameterId(i);
-        params[id] = {
-          min: core.getParameterMinimumValue(i),
-          max: core.getParameterMaximumValue(i),
-          def: core.getParameterDefaultValue(i),
-        };
-        ids.push(id);
+      let raw = null;
+      try { raw = typeof core.getModel === 'function' ? core.getModel() : core; } catch (e) { raw = null; }
+      const p = raw && raw.parameters;
+      if (p && p.ids && p.ids.length) {
+        for (let i = 0; i < p.ids.length; i++) {
+          const id = String(p.ids[i]);
+          params[id] = {
+            min: p.minimumValues ? p.minimumValues[i] : core.getParameterMinimumValue(i),
+            max: p.maximumValues ? p.maximumValues[i] : core.getParameterMaximumValue(i),
+            def: p.defaultValues ? p.defaultValues[i] : core.getParameterDefaultValue(i),
+          };
+          ids.push(id);
+        }
+      } else {
+        // フォールバック: ラッパのメソッド経由 (将来ラッパ側にIDs取得が追加された場合)
+        const count = typeof core.getParameterCount === 'function' ? core.getParameterCount() : 0;
+        const idArr = typeof core.getParameterIds === 'function' ? (core.getParameterIds() || []) : [];
+        for (let i = 0; i < count; i++) {
+          const id = idArr[i] != null ? String(idArr[i]) : 'Param#' + i;
+          params[id] = {
+            min: core.getParameterMinimumValue(i),
+            max: core.getParameterMaximumValue(i),
+            def: core.getParameterDefaultValue(i),
+          };
+          ids.push(id);
+        }
       }
       st.params = params;
       st.paramIds = ids;
@@ -684,41 +705,68 @@
     }
 
     _pickFiles() {
+      // iOS/iPadOS Safari では、Scratchのブロック実行 (requestAnimationFrame経由) から
+      // プログラム的に input.click() を呼んでも「ユーザー操作」とみなされず、
+      // ファイルピッカーが開かないことがある。
+      // そのため画面上に選択ダイアログ (オーバーレイ) を表示し、<label> の中に
+      // <input type=file> を配置する。label を直接タップすればネイティブの
+      // ファイル選択が確実に開く (iOS/iPadOS/PC すべてで共通動作)。
       return new Promise((resolve) => {
-        const input = document.createElement('input');
-        input.type = 'file';
-        input.multiple = true; // ZIP単体にも、モデル一式のまとめ選択にも対応 (iPad対応)
-        // acceptによる拡張子フィルタは付けない (iPadOSでZIPが選択できなくなるのを防ぐため)
-        input.style.position = 'absolute';
-        input.style.left = '-9999px';
         let done = false;
         const finish = (result) => {
           if (done) return;
           done = true;
-          try { input.remove(); } catch (e) { /* noop */ }
-          window.removeEventListener('focus', onMaybeClosed);
-          document.removeEventListener('pointerdown', onMaybeClosed);
+          try { overlay.remove(); } catch (e) { /* noop */ }
           resolve(result);
         };
+
+        const overlay = document.createElement('div');
+        overlay.style.cssText =
+          'position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483647;' +
+          'background:rgba(0,0,0,0.5);display:flex;align-items:center;justify-content:center;';
+        const card = document.createElement('div');
+        card.style.cssText =
+          'background:#ffffff;color:#222222;border-radius:12px;padding:20px 24px;' +
+          'text-align:center;font-family:sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.3);' +
+          'max-width:320px;-webkit-user-select:none;user-select:none;';
+        const title = document.createElement('div');
+        title.textContent = t('モデルファイルを選択', 'Select a model file');
+        title.style.cssText = 'font-size:14px;margin-bottom:14px;color:#444444;';
+        const label = document.createElement('label');
+        label.style.cssText =
+          'display:block;background:#4C97FF;color:#ffffff;border-radius:8px;' +
+          'padding:14px 24px;font-size:16px;font-weight:bold;cursor:pointer;' +
+          '-webkit-tap-highlight-color:transparent;';
+        label.textContent = t('ファイルを選ぶ', 'Choose file');
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.multiple = true; // ZIP単体にも、モデル一式のまとめ選択にも対応
+        // acceptによる拡張子フィルタは付けない (iPadOSでZIPが選択できなくなるのを防ぐため)
+        input.style.cssText = 'position:absolute;width:1px;height:1px;opacity:0;overflow:hidden;';
+        label.appendChild(input);
+        const hint = document.createElement('div');
+        hint.textContent = t('ZIPファイルまたは model3.json を含むファイル一式', '.zip archive or a set of files including model3.json');
+        hint.style.cssText = 'font-size:11px;margin-top:10px;color:#888888;';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.textContent = t('キャンセル', 'Cancel');
+        cancel.style.cssText =
+          'display:block;margin:12px auto 0;background:none;border:none;color:#666666;' +
+          'font-size:14px;text-decoration:underline;cursor:pointer;padding:4px 8px;';
+        cancel.addEventListener('click', () => finish(null));
+        // 背景タップでも取り消しとする (labelタップ・カード内タップには反応しない)
+        overlay.addEventListener('pointerdown', (e) => {
+          if (e.target === overlay) finish(null);
+        });
         input.addEventListener('change', () => {
           finish(input.files && input.files.length ? Array.from(input.files) : null);
         });
-        input.addEventListener('cancel', () => finish(null));
-        // cancelイベント非対応環境 (旧Safari/iPadOS等) 向けのフォールバック:
-        // ダイアログが閉じても選択が確定していなければ取り消し扱いにする
-        const onMaybeClosed = () => {
-          setTimeout(() => {
-            if (!done && (!input.files || !input.files.length)) finish(null);
-          }, 400);
-        };
-        window.addEventListener('focus', onMaybeClosed);
-        document.addEventListener('pointerdown', onMaybeClosed);
-        document.body.appendChild(input);
-        try {
-          input.click();
-        } catch (e) {
-          finish(null);
-        }
+        card.appendChild(title);
+        card.appendChild(label);
+        card.appendChild(hint);
+        card.appendChild(cancel);
+        overlay.appendChild(card);
+        document.body.appendChild(overlay);
       });
     }
 
@@ -776,15 +824,16 @@
         setLastError(t('モデルURLが空です。', 'Model URL is empty.'));
         return;
       }
-      // 事前チェック: 「Network error」だけでは原因が分からないため、HTTPステータスを確認する
+      // 事前チェック: 「Network error」だけでは原因が分からないため、HTTPステータスを確認する。
+      // 404/410 のみ確定エラーとして扱い、それ以外 (HEAD非対応の405等) は読み込みに進む。
       try {
         const resp = await fetch(url, { method: 'HEAD', mode: 'cors' });
-        if (!resp.ok) {
-          setLastError('URLの取得に失敗しました (HTTP ' + resp.status + ')。URLが正しいか確認してください: ' + url);
+        if (!resp.ok && (resp.status === 404 || resp.status === 410)) {
+          setLastError('URLが見つかりません (HTTP ' + resp.status + ')。URLが正しいか確認してください: ' + url);
           return;
         }
       } catch (e) {
-        // HEAD非対応サーバーや一時的エラーの可能性があるため、このまま読み込みを試みる
+        // CORS等でHEADが失敗しても、本読み込みで成功する場合があるため続行する
       }
       await this._loadFromSource(url, util, url);
     }
