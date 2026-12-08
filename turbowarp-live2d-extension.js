@@ -31,7 +31,7 @@
 
   /* ==================== 定数 ==================== */
 
-  const EXT_VERSION = '1.2.1';
+  const EXT_VERSION = '1.2.2';
 
   // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
   const CDN_URLS = {
@@ -553,31 +553,66 @@
     // メニューは拡張機能全体で共通のため、スプライト別の出し分けは不可能。
     // 最後に読み込んだモデルだけを表示すると、複数のモデルを読み込んだ場合に
     // 「他のスプライトのモデルの項目」が表示され、実行時に「存在しません」エラーになる。
-    _collectAllMenus(getter) {
+    //
+    // ★重要: 動的メニューの items は「関数そのもの」ではなく「メソッド名の文字列」で
+    //   参照する (TurboWarp公式仕様)。関数を直接渡すと scratch-vm がそれを処理せず、
+    //   scratch-blocks が選択肢を [text, value] のペア配列として解釈するため、
+    //   文字列 "Idle" が [0]="I" / [1]="d" と解釈され、ドロップダウンに
+    //   「先頭1文字」だけが表示されるバグになる (v1.2.1までの不具合)。
+    //
+    // 選択肢は { text, value } のペア形式で返す (実機で正常動作が確認済みの形式)。
+    // text/value は同一の値にする (ブロックに保存されるのは value)。
+    _collectAllMenus(getter, fallbackEmpty, fallbackNoModel) {
       const out = [];
       const pushAll = (st) => {
-        if (st) for (const item of getter(st)) if (out.indexOf(item) === -1) out.push(item);
+        if (!st) return;
+        for (const item of getter(st)) {
+          const id = String(item);
+          if (out.every((o) => o.value !== id)) out.push({ text: id, value: id });
+        }
       };
       for (const st of states.values()) pushAll(st);
       pushAll(activeState);
       if (out.length) return out;
-      return [t('(モデル未読み込み)', '(no model loaded)')];
+      const anyModel = states.size > 0 || !!activeState;
+      const label = anyModel ? fallbackEmpty : fallbackNoModel;
+      return [{ text: label, value: label }];
     }
 
-    _menuMotionGroups() {
-      return this._collectAllMenus((st) => st.motionGroups || []);
+    // 注意: これら3つのメソッドは menus.items から「メソッド名の文字列」で参照される。
+    // 名前を変える場合は getInfo() 側の文字列も必ず同時に変えること。
+    menuMotionGroups() {
+      return this._collectAllMenus((st) => st.motionGroups || [],
+        t('(モーショングループなし)', '(no motion groups)'),
+        t('(モデル未読み込み)', '(no model loaded)'));
     }
 
-    _menuExpressions() {
-      return this._collectAllMenus((st) => st.expressions || []);
+    menuExpressions() {
+      return this._collectAllMenus((st) => st.expressions || [],
+        t('(表情なし)', '(no expressions)'),
+        t('(モデル未読み込み)', '(no model loaded)'));
     }
 
-    _menuParams() {
-      return this._collectAllMenus((st) => st.paramIds || []);
+    menuParams() {
+      return this._collectAllMenus((st) => st.paramIds || [],
+        t('(パラメータなし)', '(no parameters)'),
+        t('(モデル未読み込み)', '(no model loaded)'));
     }
 
     _hasPlaceholder(v) {
-      return !v || String(v).indexOf('(モデル未読み込み)') !== -1 || String(v).indexOf('(no model loaded)') !== -1;
+      const s = String(v || '');
+      if (!s) return true;
+      // 動的メニューのプレースホルダ (選択肢として見えた場合は実行させない)
+      const placeholders = [
+        '(モデル未読み込み)', '(no model loaded)',
+        '(モーショングループなし)', '(no motion groups)',
+        '(表情なし)', '(no expressions)',
+        '(パラメータなし)', '(no parameters)',
+      ];
+      for (let i = 0; i < placeholders.length; i++) {
+        if (s.indexOf(placeholders[i]) !== -1) return true;
+      }
+      return false;
     }
 
     _buildParams(st) {
@@ -1042,8 +1077,12 @@
       const settings = st.model.internalModel.settings;
       const defs = settings.motions && settings.motions[group];
       if (!defs || !defs.length) {
-        setLastError(t('モーショングループ「' + group + '」がこのスプライトのモデルに存在しません。複数のモデルを読み込んでいる場合、メニューには他のスプライトのモデルの項目も表示されるため、ブロックを実行するスプライトを確認してください。',
-          'Motion group "' + group + '" does not exist in this sprite\'s model. When multiple models are loaded, the menu may show items from other sprites\' models.'));
+        const available = Object.keys(settings.motions || {});
+        const hint = available.length
+          ? t('利用可能なグループ: ', 'Available groups: ') + available.join(', ')
+          : t('このモデルにはモーションが定義されていません。', 'This model defines no motions.');
+        setLastError(t('モーショングループ「' + group + '」がこのスプライトのモデルに存在しません。' + hint + '複数のモデルを読み込んでいる場合、メニューには他のスプライトのモデルの項目も表示されるため、ブロックを実行するスプライトを確認してください。',
+          'Motion group "' + group + '" does not exist in this sprite\'s model. ' + hint + ' When multiple models are loaded, the menu may show items from other sprites\' models.'));
         return;
       }
       // 同一グループ内のモーションはランダム選択 (仕様書 6.3)
@@ -1390,10 +1429,13 @@
             text: t('口の開き具合', 'mouth openness'),
           },
         ],
+        // 動的メニュー (GROUP / EXPRESSION / PARAM) は「メソッド名の文字列」で参照する。
+        // 関数を直接渡すと scratch-blocks が選択肢を1文字ずつ解釈する不具合になる
+        // (v1.2.2 で修正。詳細は menuMotionGroups() のコメントを参照)。
         menus: {
-          GROUP: { items: () => this._menuMotionGroups() },
-          EXPRESSION: { items: () => this._menuExpressions() },
-          PARAM: { items: () => this._menuParams() },
+          GROUP: { items: 'menuMotionGroups' },
+          EXPRESSION: { items: 'menuExpressions' },
+          PARAM: { items: 'menuParams' },
           ONOFF: {
             acceptReporters: true,
             items: [
@@ -1401,7 +1443,14 @@
               { text: 'OFF', value: 'off' },
             ],
           },
-          QUALITY: { items: ['256', '512', '768', '1024'] },
+          QUALITY: {
+            items: [
+              { text: '256', value: '256' },
+              { text: '512', value: '512' },
+              { text: '768', value: '768' },
+              { text: '1024', value: '1024' },
+            ],
+          },
           FACE_MODE: {
             acceptReporters: true,
             items: [
