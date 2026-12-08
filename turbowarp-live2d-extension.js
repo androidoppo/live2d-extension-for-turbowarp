@@ -1,0 +1,1086 @@
+/**
+ * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
+ * Version: 1.0.0
+ *
+ * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
+ * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
+ * Scratch スプライト (BitmapSkin) として表示・制御する。
+ *
+ * 構成:
+ *   - オフスクリーン PixiJS v6 レンダラー (TurboWarp本体のPixiJSと独立)
+ *   - pixi-live2d-display 0.4.0 + Cubism Core (Live2D公式CDNから直接読み込み)
+ *   - MediaPipe FaceLandmarker によるフェイストラッキング (カメラ映像・推論結果は外部送信しない)
+ *
+ * ライセンスに関する注意:
+ *   Cubism Core (live2dcubismcore.min.js) は Live2D 専有ライセンスのため
+ *   再配布せず、必ず公式CDNから読み込む。読み込むモデルの利用規約は
+ *   利用者自身が確認する責任を負う。個人利用を想定。
+ *
+ * 配布形態: 本ファイル単体で動作 (依存ライブラリは実行時にCDNから取得)
+ */
+(function (Scratch) {
+  'use strict';
+
+  if (!Scratch.extensions.unsandboxed) {
+    throw new Error(
+      '[Live2D] この拡張機能は非サンドボックスモードで読み込んでください。' +
+      '「カスタム拡張機能を追加」→コード貼り付け→「サンドボックスなしで実行」を選択するか、' +
+      'localhost:8000 のURLから読み込んでください。'
+    );
+  }
+
+  /* ==================== 定数 ==================== */
+
+  const EXT_VERSION = '1.0.0';
+
+  // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
+  const CDN_URLS = {
+    pixi: 'https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js',
+    // Cubism Core は Live2D 専有ライセンスのため必ず公式CDNから直接読み込む (再配布不可)
+    core: 'https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js',
+    plld: 'https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js',
+    jszip: 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js',
+    tasksVision: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs',
+    tasksWasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
+    faceModel: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
+  };
+
+  // 動作確認済みサンプルモデル (Cubism 4 / jsDelivr = CORS対応)
+  const SAMPLE_MODEL_URL =
+    'https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display@0.4.0/test/assets/haru/haru_greeter_t03.2048/haru_greeter_t03.model3.json';
+
+  const DEFAULT_QUALITY = 512;
+  const QUALITY_OPTIONS = [256, 512, 768, 1024];
+  const STAGE_HEIGHT = 360; // Scratch ステージの高さ (単位)
+
+  // フェイストラッキングの調整テーブル。
+  // モデルやカメラ環境によって向きが逆になる場合は、対応する符号を -1 に変更する。
+  const TRACK_TUNE = { angleX: 1, angleY: 1, angleZ: -1, bodyX: 1, bodyY: -1 };
+  const HEAD_RANGE = 30;    // ParamAngleX/Y/Z の振れ幅 (度)
+  const BODY_RANGE = 10;    // ParamBodyAngleX/Y の振れ幅 (度)
+  const BODY_DAMP = 0.5;    // 体角度の減衰係数 (仕様書 表5)
+
+  // フェイストラッキングのマッピング対象パラメータ (仕様書 表5)
+  const TRACK_PARAMS = {
+    angle: ['ParamAngleX', 'ParamAngleY', 'ParamAngleZ'],
+    body: ['ParamBodyAngleX', 'ParamBodyAngleY'],
+  };
+
+  /* ==================== 言語 ==================== */
+
+  const LANG = (typeof navigator !== 'undefined' && navigator.language || '').toLowerCase().indexOf('ja') === 0 ? 'ja' : 'en';
+  const t = (ja, en) => (LANG === 'ja' ? ja : en);
+
+  /* ==================== 状態 ==================== */
+
+  // ブロックを実行したスプライト (RenderedTarget) ごとの状態。spec: 同時1体/スプライト
+  const states = new Map(); // target.id -> state
+  let activeState = null;   // 最近読み込まれたモデル (動的メニューのソース)
+  let lastError = '';
+  let loopRunning = false;
+  let loopPaused = false;
+
+  const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+
+  function setLastError(msg) {
+    lastError = String(msg);
+    console.error('[Live2D] ' + lastError);
+  }
+
+  function warnNoModel(op) {
+    console.warn('[Live2D] モデルが読み込まれていないため、ブロック ' + op + ' は無視されました。');
+  }
+
+  /* ==================== ライブラリ読み込み ==================== */
+
+  function loadScript(url) {
+    return new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = url;
+      el.async = false;
+      el.onload = () => resolve();
+      el.onerror = () => reject(new Error('スクリプトの読み込みに失敗しました: ' + url));
+      document.head.appendChild(el);
+    });
+  }
+
+  let libsPromise = null;
+  function loadLibs() {
+    if (!libsPromise) {
+      libsPromise = (async () => {
+        await loadScript(CDN_URLS.pixi);
+        if (!window.PIXI) throw new Error('PixiJS (CDN) の読み込みに失敗しました');
+        await loadScript(CDN_URLS.core);
+        if (!window.Live2DCubismCore) throw new Error('Cubism Core (Live2D公式CDN) の読み込みに失敗しました');
+        await loadScript(CDN_URLS.plld);
+        if (!window.PIXI.live2d) throw new Error('pixi-live2d-display (CDN) の読み込みに失敗しました');
+        // ZIP読み込み用 (pixi-live2d-display ZipLoader の実依存)
+        await loadScript(CDN_URLS.jszip);
+        if (!window.JSZip) throw new Error('JSZip (CDN) の読み込みに失敗しました');
+      })();
+      libsPromise.catch(() => {
+        libsPromise = null; // 再試行を許可
+      });
+    }
+    return libsPromise;
+  }
+
+  /* ==================== 描画ループ (BitmapSkin ブリッジ) ==================== */
+
+  function ensureLoop() {
+    loopPaused = false;
+    if (loopRunning) return;
+    loopRunning = true;
+    let last = performance.now();
+    const tick = (now) => {
+      if (!loopRunning) return;
+      requestAnimationFrame(tick);
+      const dt = Math.min(100, now - last);
+      last = now;
+      if (!loopPaused) {
+        for (const st of Array.from(states.values())) {
+          renderState(st, dt);
+        }
+      }
+    };
+    requestAnimationFrame(tick);
+  }
+
+  function renderState(st, dt) {
+    try {
+      // スプライトが削除されていたら状態を掃除
+      if (!st.target || typeof st.target.isDisposed === 'function' && st.target.isDisposed()) {
+        destroyState(st);
+        return;
+      }
+      if (!st.model || !st.renderer) return;
+
+      // 1. モデル更新 (モーション・まばたき・呼吸・物理演算)。
+      //    パラメータの上書き (トラッキング/手動) は _patchUpdate が注入するフック内で行う。
+      st.model.update(dt);
+
+      // 2. オフスクリーンcanvasへ描画
+      st.renderer.render(st.stage);
+
+      // 3. スプライトのコスチューム (BitmapSkin) へ反映
+      const r = Scratch.renderer;
+      if (r && typeof st.skinId === 'number') {
+        if (typeof r.updateBitmapSkin === 'function') {
+          r.updateBitmapSkin(st.skinId, st.canvas, 1, [st.size / 2, st.size / 2]);
+        } else {
+          // フォールバック: skinを作り直す
+          const old = st.skinId;
+          st.skinId = r.createBitmapSkin(st.canvas, 1, [st.size / 2, st.size / 2]);
+          if (typeof r.destroySkin === 'function') r.destroySkin(old);
+        }
+        // コスチューム切替等で奪われた場合に備え、毎フレーム再割当てする
+        if (typeof r.updateDrawableSkinId === 'function') {
+          r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+        }
+      }
+    } catch (e) {
+      // 毎フレームのループ内なので、連続ログを避けるため一度だけ出力
+      if (!st._errLogged) {
+        st._errLogged = true;
+        setLastError('描画ループでエラーが発生しました: ' + (e && e.message));
+      }
+    }
+  }
+
+  function destroyState(st) {
+    try {
+      if (st.skinId !== undefined && typeof Scratch.renderer.destroySkin === 'function') {
+        Scratch.renderer.destroySkin(st.skinId);
+      }
+    } catch (e) { /* noop */ }
+    try { if (st.model) st.model.destroy(); } catch (e) { /* noop */ }
+    try { if (st.renderer) st.renderer.destroy(true); } catch (e) { /* noop */ }
+    if (st.target) states.delete(st.target.id);
+    if (activeState === st) activeState = null;
+  }
+
+  /* ==================== フェイストラッカー (MediaPipe FaceLandmarker) ==================== */
+
+  class FaceTracker {
+    constructor() {
+      this.running = false;
+      this.smoothnessPct = 60; // なめらかさ 0-100 (既定60: 仕様書 6.5)
+      this.latest = null;
+      this._stream = null;
+      this._video = null;
+      this._landmarker = null;
+      this._lastVideoTime = -1;
+      this._lastSeen = 0;
+      this._s = null;      // 平滑化済みの値
+      this._lastRaw = null;
+    }
+
+    async start() {
+      if (this.running) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('この環境ではカメラを利用できません');
+      }
+      // カメラ許可を要求 (許可されない場合は例外 -> faceToggle でエラー格納)
+      this._stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { width: { ideal: 320 }, height: { ideal: 240 }, facingMode: 'user' },
+      });
+      const video = document.createElement('video');
+      video.muted = true;
+      video.playsInline = true;
+      video.setAttribute('playsinline', '');
+      video.style.display = 'none';
+      video.srcObject = this._stream;
+      document.body.appendChild(video);
+      await video.play();
+      this._video = video;
+
+      const vision = await import(CDN_URLS.tasksVision);
+      const fileset = await vision.FilesetResolver.forVisionTasks(CDN_URLS.tasksWasm);
+      const opts = (delegate) => ({
+        baseOptions: { modelAssetPath: CDN_URLS.faceModel, delegate },
+        runningMode: 'VIDEO',
+        numFaces: 1,
+        outputFaceBlendshapes: true,
+        outputFacialTransformationMatrixes: true,
+      });
+      let landmarker;
+      try {
+        landmarker = await vision.FaceLandmarker.createFromOptions(fileset, opts('GPU'));
+      } catch (e) {
+        landmarker = await vision.FaceLandmarker.createFromOptions(fileset, opts('CPU'));
+      }
+      this._landmarker = landmarker;
+      this._lastVideoTime = -1;
+      this._lastSeen = 0;
+      this.running = true;
+      this._detectLoop();
+    }
+
+    async _detectLoop() {
+      // 目標推論頻度 30fps (仕様書 6.5)。負荷に応じて自然に低下しても平滑化で吸収する。
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      while (this.running) {
+        await sleep(33);
+        const v = this._video;
+        if (!v || v.readyState < 2 || !this._landmarker) continue;
+        if (v.currentTime === this._lastVideoTime) continue; // 新しいフレームのみ
+        this._lastVideoTime = v.currentTime;
+        let res = null;
+        try {
+          res = this._landmarker.detectForVideo(v, performance.now());
+        } catch (e) {
+          continue;
+        }
+        this._process(res, performance.now());
+      }
+    }
+
+    _process(res, now) {
+      const DEFAULTS = {
+        angleX: 0, angleY: 0, angleZ: 0, bodyX: 0, bodyY: 0,
+        eyeL: 1, eyeR: 1, brow: 0, mouthOpen: 0, mouthForm: 0,
+      };
+
+      const shapes = res && res.faceBlendshapes && res.faceBlendshapes[0];
+      const score = (name) => {
+        if (!shapes || !shapes.categories) return 0;
+        for (const c of shapes.categories) {
+          if (c.categoryName === name) return c.score;
+        }
+        return 0;
+      };
+      const lm = res && res.faceLandmarks && res.faceLandmarks[0];
+      const mtx = res && res.facialTransformationMatrixes && res.facialTransformationMatrixes[0];
+
+      let raw = null;
+      if (lm || mtx || shapes) {
+        let ax = 0, ay = 0, az = 0;
+        if (mtx && mtx.data) {
+          // 4x4 変換行列 (列優先) から回転を抽出し、オイラー角 (度) へ変換
+          const d = mtx.data;
+          const R2D = 180 / Math.PI;
+          const pitch = Math.atan2(d[6], d[10]);
+          const yaw = Math.atan2(-d[2], Math.hypot(d[6], d[10]));
+          const roll = Math.atan2(d[1], d[0]);
+          ax = yaw * R2D;
+          ay = pitch * R2D;
+          az = roll * R2D;
+        }
+        let bx = 0, by = 0;
+        if (lm && lm.length) {
+          // 特徴点の重心 -> 顔の横/縦位置
+          let sx = 0, sy = 0;
+          for (const p of lm) { sx += p.x; sy += p.y; }
+          bx = clamp((sx / lm.length - 0.5) * 2, -1, 1) * BODY_RANGE;
+          by = clamp((sy / lm.length - 0.5) * 2, -1, 1) * BODY_RANGE;
+        }
+        // ブレンドシェイプ -> Cubism 標準パラメータ (仕様書 表5)
+        raw = {
+          angleX: clamp(ax * TRACK_TUNE.angleX, -HEAD_RANGE, HEAD_RANGE),
+          angleY: clamp(ay * TRACK_TUNE.angleY, -HEAD_RANGE, HEAD_RANGE),
+          angleZ: clamp(az * TRACK_TUNE.angleZ, -HEAD_RANGE, HEAD_RANGE),
+          bodyX: clamp(bx * TRACK_TUNE.bodyX, -BODY_RANGE, BODY_RANGE) * BODY_DAMP,
+          bodyY: clamp(by * TRACK_TUNE.bodyY, -BODY_RANGE, BODY_RANGE) * BODY_DAMP,
+          eyeL: clamp(1 - score('eyeBlinkLeft'), 0, 1),
+          eyeR: clamp(1 - score('eyeBlinkRight'), 0, 1),
+          brow: clamp(score('browInnerUp'), 0, 1),
+          mouthOpen: clamp(score('jawOpen'), 0, 1),
+          mouthForm: clamp(
+            (score('mouthSmileLeft') + score('mouthSmileRight')) / 2 - score('mouthPucker'), -1, 1
+          ),
+        };
+        this._lastSeen = now;
+      }
+
+      if (!raw) {
+        // 顔が見えない場合: 500ms は最後の値を保持し、その後は徐々に初期値へ戻す
+        if (now - this._lastSeen < 500 && this._lastRaw) {
+          raw = this._lastRaw;
+        } else {
+          raw = DEFAULTS;
+        }
+      }
+      this._lastRaw = raw;
+
+      // 一次ローパスフィルタ (なめらかさ 0-100 -> alpha 0-0.95)
+      const a = clamp(this.smoothnessPct / 100, 0, 0.95);
+      const s = this._s || (this._s = Object.assign({}, DEFAULTS));
+      for (const k in DEFAULTS) {
+        s[k] = s[k] * a + raw[k] * (1 - a);
+      }
+      this.latest = {
+        angle: { x: s.angleX, y: s.angleY, z: s.angleZ },
+        body: { x: s.bodyX, y: s.bodyY },
+        eyeL: s.eyeL,
+        eyeR: s.eyeR,
+        brow: s.brow,
+        mouthOpen: s.mouthOpen,
+        mouthForm: s.mouthForm,
+      };
+    }
+
+    stop() {
+      this.running = false;
+      try { if (this._stream) this._stream.getTracks().forEach((tr) => tr.stop()); } catch (e) { /* noop */ }
+      try { if (this._video) this._video.remove(); } catch (e) { /* noop */ }
+      try { if (this._landmarker && this._landmarker.close) this._landmarker.close(); } catch (e) { /* noop */ }
+      this._stream = null;
+      this._video = null;
+      this._landmarker = null;
+      this.latest = null;
+      this._s = null;
+      this._lastRaw = null;
+    }
+  }
+
+  const faceTracker = new FaceTracker();
+
+  /* ==================== 拡張機能本体 ==================== */
+
+  class Live2DExtension {
+    constructor() {
+      this.sensitivity = 100; // フェイストラッキング感度 0-200 (既定100)
+      faceTracker.smoothnessPct = 60;
+      // 緑旗停止で描画ループを停止し、開始で再開する (仕様書 4.2)
+      try {
+        Scratch.vm.runtime.on('PROJECT_STOP_ALL', () => { loopPaused = true; });
+        Scratch.vm.runtime.on('PROJECT_START', () => { ensureLoop(); });
+      } catch (e) { /* noop */ }
+    }
+
+    /* ---------- 内部ヘルパー ---------- */
+
+    _state(target) {
+      if (!target) return null;
+      const st = states.get(target.id);
+      if (!st) warnNoModel('(ブロック)');
+      return st || null;
+    }
+
+    _menuMotionGroups() {
+      const st = activeState;
+      if (st && st.motionGroups.length) return st.motionGroups.slice();
+      return [t('(モデル未読み込み)', '(no model loaded)')];
+    }
+
+    _menuExpressions() {
+      const st = activeState;
+      if (st && st.expressions.length) return st.expressions.slice();
+      return [t('(モデル未読み込み)', '(no model loaded)')];
+    }
+
+    _menuParams() {
+      const st = activeState;
+      if (st && st.paramIds.length) return st.paramIds.slice();
+      return [t('(モデル未読み込み)', '(no model loaded)')];
+    }
+
+    _hasPlaceholder(v) {
+      return !v || String(v).indexOf('(モデル未読み込み)') !== -1 || String(v).indexOf('(no model loaded)') !== -1;
+    }
+
+    _buildParams(st) {
+      // モデルが定義する全パラメータのIDと値域を収集 (仕様書 6.4)
+      const core = st.model.internalModel.coreModel;
+      const params = {};
+      const ids = [];
+      const count = core.getParameterCount();
+      for (let i = 0; i < count; i++) {
+        const id = core.getParameterId(i);
+        params[id] = {
+          min: core.getParameterMinimumValue(i),
+          max: core.getParameterMaximumValue(i),
+          def: core.getParameterDefaultValue(i),
+        };
+        ids.push(id);
+      }
+      st.params = params;
+      st.paramIds = ids;
+    }
+
+    _setupRenderer(st, size) {
+      const PIXI = window.PIXI;
+      const canvas = document.createElement('canvas');
+      const renderer = new PIXI.Renderer({
+        view: canvas,
+        width: size,
+        height: size,
+        backgroundAlpha: 0,
+        antialias: true,
+        autoDensity: false,
+        resolution: 1,
+      });
+      const stage = new PIXI.Container();
+      st.renderer = renderer;
+      st.stage = stage;
+      st.canvas = canvas;
+      st.size = size;
+
+      // モデルの自然サイズを求め、canvasに収まるようスケール調整 (仕様書 4.4)
+      let natW = 0, natH = 0;
+      try {
+        natW = st.model.internalModel.width;
+        natH = st.model.internalModel.height;
+      } catch (e) { /* noop */ }
+      if (!(natW > 0 && natH > 0)) {
+        const b = st.model.getLocalBounds();
+        natW = b.width;
+        natH = b.height;
+      }
+      st.naturalW = Math.max(1, natW);
+      st.naturalH = Math.max(1, natH);
+
+      st.model.anchor.set(0.5, 0.5);
+      st.stage.addChild(st.model);
+      this._fitModel(st);
+    }
+
+    _fitModel(st) {
+      const pad = 0.92;
+      const scale = Math.min(st.size * pad / st.naturalW, st.size * pad / st.naturalH);
+      st.model.scale.set(scale, scale);
+      st.model.position.set(st.size / 2, st.size / 2);
+    }
+
+    _attachSkin(st) {
+      const r = Scratch.renderer;
+      if (!r) throw new Error('レンダラーにアクセスできません');
+      st.skinId = r.createBitmapSkin(st.canvas, 1, [st.size / 2, st.size / 2]);
+      if (typeof r.updateDrawableSkinId === 'function') {
+        r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+      }
+    }
+
+    _autofit(st, target) {
+      // モデルの表示高さがステージ高さに収まるよう、スプライトの大きさと位置を設定 (仕様書 6.2)
+      try {
+        const drawnH = Math.max(1, st.naturalH * st.model.scale.y); // canvas上での描画高さ (px)
+        const percent = clamp((STAGE_HEIGHT / drawnH) * 100, 5, 500);
+        target.setSize(percent);
+        target.setXY(0, 0);
+      } catch (e) {
+        setLastError('自動調整に失敗しました: ' + (e && e.message));
+      }
+    }
+
+    _patchUpdate(st) {
+      // パラメータ合成の優先度: 手動指定値 > フェイストラッキング値 > モーション出力 (仕様書 6.4)
+      // - motionManager.update の後 : 物理演算がトラッキング値を参照できる
+      // - coreModel.update の直前    : まばたき・呼吸などの上書きに勝つ
+      const im = st.model.internalModel;
+      const core = im.coreModel;
+      const apply = () => this._applyOverrides(st, core);
+
+      const mm = im.motionManager;
+      if (mm && typeof mm.update === 'function') {
+        const origMM = mm.update.bind(mm);
+        mm.update = (m, now) => {
+          const r = origMM(m, now);
+          try { apply(); } catch (e) { /* noop */ }
+          return r;
+        };
+      }
+      const origCore = core.update.bind(core);
+      core.update = () => {
+        try { apply(); } catch (e) { /* noop */ }
+        origCore();
+      };
+
+      // アイドルモーション ON/OFF (仕様書 6.3)
+      if (mm && typeof mm.startRandomMotion === 'function') {
+        const origStart = mm.startRandomMotion.bind(mm);
+        mm.startRandomMotion = (group, priority) => {
+          if (priority === 1 && !st.idleEnabled) return Promise.resolve(false);
+          return origStart(group, priority);
+        };
+      }
+    }
+
+    _applyOverrides(st, core) {
+      // 1) フェイストラッキング値
+      if (faceTracker.running && faceTracker.latest) {
+        const tr = faceTracker.latest;
+        const g = this.sensitivity / 100;
+        const set = (id, v) => {
+          const p = st.params[id];
+          if (p) core.setParameterValueById(id, clamp(v, p.min, p.max));
+        };
+        set('ParamAngleX', tr.angle.x * g);
+        set('ParamAngleY', tr.angle.y * g);
+        set('ParamAngleZ', tr.angle.z * g);
+        set('ParamBodyAngleX', tr.body.x * g);
+        set('ParamBodyAngleY', tr.body.y * g);
+        set('ParamEyeLOpen', tr.eyeL);
+        set('ParamEyeROpen', tr.eyeR);
+        set('ParamBrowLY', tr.brow * g);
+        set('ParamBrowRY', tr.brow * g);
+        set('ParamMouthOpenY', tr.mouthOpen);
+        set('ParamMouthForm', tr.mouthForm * g);
+      }
+      // 2) 手動指定値 (最優先)
+      for (const [id, v] of st.manual) {
+        const p = st.params[id];
+        if (p) core.setParameterValueById(id, clamp(v, p.min, p.max));
+      }
+    }
+
+    _collectMenus(st) {
+      const settings = st.model.internalModel.settings;
+      st.motionGroups = [];
+      try {
+        if (settings.motions) st.motionGroups = Object.keys(settings.motions);
+      } catch (e) { /* noop */ }
+      st.expressions = [];
+      try {
+        if (Array.isArray(settings.expressions)) {
+          st.expressions = settings.expressions.map((e) => e.Name).filter(Boolean);
+        }
+      } catch (e) { /* noop */ }
+    }
+
+    _createModel(source) {
+      const Live2D = window.PIXI.live2d;
+      const opts = { autoInteract: false };
+      if (typeof source === 'string') {
+        return Live2D.Live2DModel.from(source, opts);
+      }
+      // ZIP (File / Blob)
+      return Live2D.Live2DModel.from(source, opts).catch((e1) =>
+        Live2D.Live2DModel.from(new Live2D.ZipLoader(source), opts)
+      );
+    }
+
+    async _loadFromSource(source, util, label) {
+      try {
+        await loadLibs();
+        const model = await this._createModel(source);
+        model.autoUpdate = false; // 描画ループで手動更新する (仕様書 4.2)
+
+        const target = util.target;
+        const old = states.get(target.id);
+        if (old) destroyState(old); // 再読み込み時は旧モデルを破棄
+
+        const st = {
+          target,
+          model,
+          manual: new Map(),
+          idleEnabled: true,      // アイドルモーション自動再生は既定で有効 (仕様書 6.3)
+          motionEndTime: 0,
+          motionGroups: [],
+          expressions: [],
+          paramIds: [],
+          params: {},
+          size: DEFAULT_QUALITY,
+        };
+        this._setupRenderer(st, DEFAULT_QUALITY);
+        this._collectMenus(st);
+        this._buildParams(st);
+        this._patchUpdate(st);
+        this._attachSkin(st);
+
+        states.set(target.id, st);
+        activeState = st;
+
+        // スプライトの大きさを自動調整 (仕様書 4.4 / 6.2)
+        this._autofit(st, target);
+
+        // ハットブロック「モデルを読み込んだとき」を発火 (1回のみ)
+        this._justLoaded = true;
+        setTimeout(() => { this._justLoaded = false; }, 80);
+        try { Scratch.vm.runtime.startHats('live2d_whenLoaded'); } catch (e) { /* noop */ }
+
+        ensureLoop();
+        console.info('[Live2D] モデルを読み込みました: ' + label);
+      } catch (e) {
+        setLastError('モデルの読み込みに失敗しました (' + label + '): ' + (e && e.message));
+      }
+    }
+
+    _pickZipFile() {
+      return new Promise((resolve) => {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = '.zip,application/zip';
+        input.style.position = 'absolute';
+        input.style.left = '-9999px';
+        input.addEventListener('change', () => {
+          const f = input.files && input.files[0];
+          try { input.remove(); } catch (e) { /* noop */ }
+          resolve(f || null);
+        });
+        input.addEventListener('cancel', () => {
+          try { input.remove(); } catch (e) { /* noop */ }
+          resolve(null);
+        });
+        document.body.appendChild(input);
+        try {
+          input.click();
+        } catch (e) {
+          resolve(null);
+        }
+      });
+    }
+
+    /* ---------- ブロック実装: モデル読み込み・表示 ---------- */
+
+    async loadUrl(args, util) {
+      const url = String(args.URL || '').trim();
+      if (!url) {
+        setLastError(t('モデルURLが空です。', 'Model URL is empty.'));
+        return;
+      }
+      await this._loadFromSource(url, util, url);
+    }
+
+    async loadFile(args, util) {
+      const file = await this._pickZipFile();
+      if (!file) {
+        setLastError(t('ZIPファイルが選択されませんでした。', 'No ZIP file was selected.'));
+        return;
+      }
+      await this._loadFromSource(file, util, file.name);
+    }
+
+    autofit(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      this._autofit(st, util.target);
+    }
+
+    isLoaded(args, util) {
+      const st = states.get(util.target.id);
+      return !!(st && st.model);
+    }
+
+    whenLoaded() {
+      // エッジが立ち上がった瞬間のみ true を返す (startHats と併用)
+      return !!this._justLoaded;
+    }
+
+    lastError() {
+      return lastError;
+    }
+
+    /* ---------- ブロック実装: モーション・表情 ---------- */
+
+    async startMotion(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const group = String(args.GROUP || '');
+      if (this._hasPlaceholder(group)) return warnNoModel('startMotion');
+      const priority = clamp(Math.round(Number(args.PRIORITY) || 2), 1, 3);
+      const settings = st.model.internalModel.settings;
+      const defs = settings.motions && settings.motions[group];
+      if (!defs || !defs.length) {
+        setLastError(t('モーショングループ「' + group + '」がモデルに存在しません。', 'Motion group "' + group + '" does not exist in the model.'));
+        return;
+      }
+      // 同一グループ内のモーションはランダム選択 (仕様書 6.3)
+      const index = Math.floor(Math.random() * defs.length);
+      const def = defs[index];
+      const duration = def && def.Meta && typeof def.Meta.Duration === 'number' ? def.Meta.Duration : 3;
+      try {
+        const ok = await st.model.motion(group, index, priority);
+        if (ok) st.motionEndTime = Date.now() + duration * 1000;
+      } catch (e) {
+        setLastError('モーション「' + group + '」の開始に失敗しました: ' + (e && e.message));
+      }
+    }
+
+    async waitMotion(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const end = st.motionEndTime;
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      while (st.model && Date.now() < end) {
+        await sleep(16);
+      }
+    }
+
+    stopMotion(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const mm = st.model.internalModel.motionManager;
+      if (mm && typeof mm.stopAllMotions === 'function') {
+        mm.stopAllMotions();
+      }
+      st.motionEndTime = 0;
+    }
+
+    setIdle(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      st.idleEnabled = String(args.ONOFF) !== 'off';
+    }
+
+    async setExpression(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const name = String(args.NAME || '');
+      if (this._hasPlaceholder(name)) return warnNoModel('setExpression');
+      try {
+        await st.model.expression(name);
+      } catch (e) {
+        setLastError('表情「' + name + '」の設定に失敗しました: ' + (e && e.message));
+      }
+    }
+
+    resetExpression(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      try {
+        const em = st.model.internalModel.motionManager.expressionManager;
+        if (em && typeof em.resetExpression === 'function') em.resetExpression();
+      } catch (e) { /* noop */ }
+    }
+
+    /* ---------- ブロック実装: パラメータ・品質 ---------- */
+
+    setParam(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const id = String(args.ID || '');
+      if (this._hasPlaceholder(id)) return warnNoModel('setParam');
+      st.manual.set(id, Number(args.VALUE) || 0);
+    }
+
+    changeParam(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const id = String(args.ID || '');
+      if (this._hasPlaceholder(id)) return warnNoModel('changeParam');
+      let current = 0;
+      try {
+        current = st.model.internalModel.coreModel.getParameterValueById(id) || 0;
+      } catch (e) { /* noop */ }
+      st.manual.set(id, current + (Number(args.VALUE) || 0));
+    }
+
+    getParam(args, util) {
+      const st = this._state(util.target);
+      if (!st) return 0;
+      const id = String(args.ID || '');
+      if (this._hasPlaceholder(id)) return 0;
+      try {
+        return Number(st.model.internalModel.coreModel.getParameterValueById(id)) || 0;
+      } catch (e) {
+        return 0;
+      }
+    }
+
+    resetParams(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      st.manual.clear();
+      try {
+        const core = st.model.internalModel.coreModel;
+        for (const id in st.params) {
+          core.setParameterValueById(id, st.params[id].def);
+        }
+      } catch (e) { /* noop */ }
+      this.resetExpression(args, util);
+    }
+
+    setQuality(args, util) {
+      const st = this._state(util.target);
+      if (!st) return;
+      const n = Number(args.QUALITY) || DEFAULT_QUALITY;
+      if (QUALITY_OPTIONS.indexOf(n) === -1) n = DEFAULT_QUALITY;
+      if (n === st.size) return;
+      const ratio = n / st.size;
+      st.size = n;
+      st.renderer.resize(n, n);
+      st.model.scale.set(st.model.scale.x * ratio, st.model.scale.y * ratio);
+      st.model.position.set(n / 2, n / 2);
+      // skinを作り直して割り当て直す
+      const r = Scratch.renderer;
+      try {
+        if (typeof r.destroySkin === 'function') r.destroySkin(st.skinId);
+      } catch (e) { /* noop */ }
+      st.skinId = r.createBitmapSkin(st.canvas, 1, [n / 2, n / 2]);
+      if (typeof r.updateDrawableSkinId === 'function') {
+        r.updateDrawableSkinId(st.target.drawableId, st.skinId);
+      }
+      this._autofit(st, st.target);
+    }
+
+    /* ---------- ブロック実装: フェイストラッキング ---------- */
+
+    async faceToggle(args) {
+      const mode = String(args.MODE);
+      if (mode === 'stop') {
+        faceTracker.stop();
+        return;
+      }
+      if (faceTracker.running) return;
+      try {
+        await faceTracker.start();
+      } catch (e) {
+        setLastError(
+          t('フェイストラッキングを開始できませんでした (カメラ許可を確認してください): ',
+            'Could not start face tracking (check camera permission): ') + (e && e.message)
+        );
+      }
+    }
+
+    faceSensitivity(args) {
+      this.sensitivity = clamp(Number(args.V) || 0, 0, 200);
+    }
+
+    faceSmoothness(args) {
+      faceTracker.smoothnessPct = clamp(Number(args.V) || 0, 0, 100);
+    }
+
+    faceActive() {
+      return faceTracker.running;
+    }
+
+    mouthOpen() {
+      if (faceTracker.running && faceTracker.latest) {
+        return Math.round(clamp(faceTracker.latest.mouthOpen, 0, 1) * 100);
+      }
+      const st = activeState;
+      if (!st) return 0;
+      try {
+        const v = st.model.internalModel.coreModel.getParameterValueById('ParamMouthOpenY');
+        return Math.round(clamp(Number(v) || 0, 0, 1) * 100);
+      } catch (e) {
+        return 0;
+      }
+    }
+
+    /* ---------- ブロック定義 (仕様書 第7章 表6-9) ---------- */
+
+    getInfo() {
+      return {
+        id: 'live2d',
+        name: 'Live2D',
+        version: EXT_VERSION,
+        color1: '#9B59D0',
+        color2: '#8A4BB8',
+        color3: '#773C9E',
+        blocks: [
+          /* ---- 表6: モデル読み込み・表示 ---- */
+          {
+            opcode: 'loadUrl',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('[URL] からモデルを読み込む', 'load model from [URL]'),
+            arguments: {
+              URL: { type: Scratch.ArgumentType.STRING, defaultValue: SAMPLE_MODEL_URL },
+            },
+          },
+          {
+            opcode: 'loadFile',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('ファイルからモデルを読み込む', 'load model from file'),
+          },
+          {
+            opcode: 'autofit',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('モデルの大きさを自動調整する', 'auto-fit model size'),
+          },
+          {
+            opcode: 'isLoaded',
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: t('モデルを読み込んでいる？', 'model loaded?'),
+          },
+          {
+            opcode: 'whenLoaded',
+            blockType: Scratch.BlockType.HAT,
+            text: t('モデルを読み込んだとき', 'when model is loaded'),
+          },
+          {
+            opcode: 'lastError',
+            blockType: Scratch.BlockType.REPORTER,
+            text: t('最後に発生したエラー', 'last error'),
+          },
+
+          /* ---- 表7: モーション・表情 ---- */
+          {
+            opcode: 'startMotion',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('[GROUP] のモーションを [PRIORITY] で開始する', 'start motion in [GROUP] with priority [PRIORITY]'),
+            arguments: {
+              GROUP: { type: Scratch.ArgumentType.STRING, menu: 'GROUP' },
+              PRIORITY: { type: Scratch.ArgumentType.NUMBER, defaultValue: 2 },
+            },
+          },
+          {
+            opcode: 'waitMotion',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('[GROUP] のモーションが終わるまで待つ', 'wait until [GROUP] motion finishes'),
+            arguments: {
+              GROUP: { type: Scratch.ArgumentType.STRING, menu: 'GROUP' },
+            },
+          },
+          {
+            opcode: 'stopMotion',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('モーションを止める', 'stop motion'),
+          },
+          {
+            opcode: 'setIdle',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('アイドルモーションを [ONOFF] にする', 'turn idle motion [ONOFF]'),
+            arguments: {
+              ONOFF: { type: Scratch.ArgumentType.STRING, menu: 'ONOFF', defaultValue: 'on' },
+            },
+          },
+          {
+            opcode: 'setExpression',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('表情 [NAME] を設定する', 'set expression [NAME]'),
+            arguments: {
+              NAME: { type: Scratch.ArgumentType.STRING, menu: 'EXPRESSION' },
+            },
+          },
+          {
+            opcode: 'resetExpression',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('表情をリセットする', 'reset expression'),
+          },
+
+          /* ---- 表8: パラメータ・品質 ---- */
+          {
+            opcode: 'setParam',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('パラメータ [ID] を [VALUE] にする', 'set parameter [ID] to [VALUE]'),
+            arguments: {
+              ID: { type: Scratch.ArgumentType.STRING, menu: 'PARAM' },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 0 },
+            },
+          },
+          {
+            opcode: 'changeParam',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('パラメータ [ID] を [VALUE] ずつ変える', 'change parameter [ID] by [VALUE]'),
+            arguments: {
+              ID: { type: Scratch.ArgumentType.STRING, menu: 'PARAM' },
+              VALUE: { type: Scratch.ArgumentType.NUMBER, defaultValue: 10 },
+            },
+          },
+          {
+            opcode: 'getParam',
+            blockType: Scratch.BlockType.REPORTER,
+            text: t('パラメータ [ID]', 'parameter [ID]'),
+            arguments: {
+              ID: { type: Scratch.ArgumentType.STRING, menu: 'PARAM' },
+            },
+          },
+          {
+            opcode: 'resetParams',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('すべてのパラメータを初期値に戻す', 'reset all parameters to default'),
+          },
+          {
+            opcode: 'setQuality',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('描画品質を [Q] にする', 'set render quality to [Q]'),
+            arguments: {
+              Q: { type: Scratch.ArgumentType.STRING, menu: 'QUALITY', defaultValue: '512' },
+            },
+          },
+
+          /* ---- 表9: フェイストラッキング ---- */
+          {
+            opcode: 'faceToggle',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('フェイストラッキングを [MODE] する', 'face tracking [MODE]'),
+            arguments: {
+              MODE: { type: Scratch.ArgumentType.STRING, menu: 'FACE_MODE', defaultValue: 'start' },
+            },
+          },
+          {
+            opcode: 'faceSensitivity',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('フェイストラッキングの感度を [V] ％にする', 'set face tracking sensitivity to [V] %'),
+            arguments: {
+              V: { type: Scratch.ArgumentType.NUMBER, defaultValue: 100 },
+            },
+          },
+          {
+            opcode: 'faceSmoothness',
+            blockType: Scratch.BlockType.COMMAND,
+            text: t('フェイストラッキングのなめらかさを [V] ％にする', 'set face tracking smoothness to [V] %'),
+            arguments: {
+              V: { type: Scratch.ArgumentType.NUMBER, defaultValue: 60 },
+            },
+          },
+          {
+            opcode: 'faceActive',
+            blockType: Scratch.BlockType.BOOLEAN,
+            text: t('フェイストラッキング中？', 'face tracking active?'),
+          },
+          {
+            opcode: 'mouthOpen',
+            blockType: Scratch.BlockType.REPORTER,
+            text: t('口の開き具合', 'mouth openness'),
+          },
+        ],
+        menus: {
+          GROUP: { items: () => this._menuMotionGroups() },
+          EXPRESSION: { items: () => this._menuExpressions() },
+          PARAM: { items: () => this._menuParams() },
+          ONOFF: {
+            acceptReporters: true,
+            items: [
+              { text: 'ON', value: 'on' },
+              { text: 'OFF', value: 'off' },
+            ],
+          },
+          QUALITY: { items: ['256', '512', '768', '1024'] },
+          FACE_MODE: {
+            acceptReporters: true,
+            items: [
+              { text: t('開始', 'start'), value: 'start' },
+              { text: t('停止', 'stop'), value: 'stop' },
+            ],
+          },
+        },
+      };
+    }
+  }
+
+  Scratch.extensions.register(new Live2DExtension());
+})(Scratch); 
