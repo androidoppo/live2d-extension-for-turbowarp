@@ -1,6 +1,6 @@
 /**
  * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
- * Version: 1.1.1 (BitmapSkin橋渡しの修正: WebGL canvasを2D canvasに変換してから渡す)
+ * Version: 1.2.0 (再描画要求の追加 / blit検証+readPixelsフォールバック / コンテキストロスト対応)
  *
  * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
  * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
@@ -31,7 +31,7 @@
 
   /* ==================== 定数 ==================== */
 
-  const EXT_VERSION = '1.1.1';
+  const EXT_VERSION = '1.2.0';
 
   // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
   const CDN_URLS = {
@@ -230,6 +230,11 @@
         if (typeof r.updateDrawableSkinId === 'function') {
           r.updateDrawableSkinId(st.target.drawableId, st.skinId);
         }
+        // Scratch側のステージ再描画を要求する (重要):
+        // 拡張機能からのBitmapSkin更新はScratchのブロック実行外なので、
+        // requestRedrawがないとTurboWarpが再描画せず「読み込んだのに表示されない」
+        // または「動かない」ように見える。
+        requestStageRedraw();
       }
     } catch (e) {
       // 毎フレームのループ内なので、連続ログを避けるため一度だけ出力
@@ -240,7 +245,17 @@
     }
   }
 
-  // WebGL描画結果を2D canvasへ転写する (BitmapSkinに渡す用)
+  // ステージの再描画を要求する (ブロック実行外からの更新を画面に反映させる)
+  function requestStageRedraw() {
+    try {
+      const rt = Scratch.vm && Scratch.vm.runtime;
+      if (rt && typeof rt.requestRedraw === 'function') rt.requestRedraw();
+    } catch (e) { /* noop */ }
+  }
+
+  // WebGL描画結果を2D canvasへ転写する (BitmapSkinに渡す用)。
+  // drawImageは通常の環境で正しく動くが、Firefox の一部環境で空になる報告があるため、
+  // 最初の数フレームは結果を検証し、空の場合は gl.readPixels 経路へ自動切替する。
   function blitToCopyCanvas(st) {
     if (!st.copyCanvas) {
       st.copyCanvas = document.createElement('canvas');
@@ -250,9 +265,66 @@
       st.copyCanvas.width = st.size;
       st.copyCanvas.height = st.size;
     }
+    if (st._useReadPixels) {
+      blitViaReadPixels(st);
+      return;
+    }
     const ctx = st.copyCtx;
     ctx.clearRect(0, 0, st.size, st.size);
     ctx.drawImage(st.canvas, 0, 0, st.size, st.size);
+    // 検証: 起動直後の5フレームだけ、GL側とコピー側の内容を比較する
+    st._blitChecks = (st._blitChecks || 0) + 1;
+    if (st._blitChecks <= 5 && !blitIsCorrect(st)) {
+      st._useReadPixels = true;
+      blitViaReadPixels(st);
+    }
+  }
+
+  // GLフレームバッファに内容があるのにコピーcanvasが空ならfalse (drawImage失敗)
+  function blitIsCorrect(st) {
+    try {
+      if (!st.renderer || !st.renderer.gl) return true;
+      const gl = st.renderer.gl;
+      const w = st.size;
+      const y0 = Math.floor(st.size / 2) - 4; // 中央8行の帯で比較
+      const glBuf = new Uint8Array(w * 8 * 4);
+      gl.readPixels(0, y0, w, 8, gl.RGBA, gl.UNSIGNED_BYTE, glBuf);
+      let glA = 0;
+      for (let i = 3; i < glBuf.length; i += 12) if (glBuf[i] > 0) glA++;
+      const d = st.copyCtx.getImageData(0, y0, w, 8).data;
+      let cA = 0;
+      for (let i = 3; i < d.length; i += 12) if (d[i] > 0) cA++;
+      return !(glA > 0 && cA === 0);
+    } catch (e) {
+      return true; // 検証自体に失敗した場合は既定経路を維持
+    }
+  }
+
+  // gl.readPixels → ImageData → putImageData による確実な転写 (低速だがフォールバック用)。
+  // GLの原点は左下なので行を上下反転し、フレームバッファはpremultiplied alphaで
+  // あるため2D canvas用にアンプリマルチプライする。
+  function blitViaReadPixels(st) {
+    const gl = st.renderer.gl;
+    const w = st.size, h = st.size;
+    if (!st._pixBuf || st._pixBuf.length !== w * h * 4) st._pixBuf = new Uint8Array(w * h * 4);
+    if (!st._imgData || st._imgData.width !== w || st._imgData.height !== h) {
+      st._imgData = st.copyCtx.createImageData(w, h);
+    }
+    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, st._pixBuf);
+    const d = st._imgData.data;
+    const row = w * 4;
+    for (let y = 0; y < h; y++) {
+      d.set(st._pixBuf.subarray((h - 1 - y) * row, (h - y) * row), y * row);
+    }
+    for (let i = 0; i < d.length; i += 4) {
+      const a = d[i + 3];
+      if (a > 0 && a < 255) {
+        d[i] = Math.min(255, (d[i] * 255 / a) | 0);
+        d[i + 1] = Math.min(255, (d[i + 1] * 255 / a) | 0);
+        d[i + 2] = Math.min(255, (d[i + 2] * 255 / a) | 0);
+      }
+    }
+    st.copyCtx.putImageData(st._imgData, 0, 0);
   }
 
   function destroyState(st) {
@@ -542,6 +614,19 @@
         // render直後に2D canvasへdrawImageするため、フレームバッファを保持させる
         preserveDrawingBuffer: true,
       });
+      // WebGLコンテキストロストの監視。
+      // preventDefault()すると復元可能になり、PixiJSが自動で復旧する (テクスチャ再アップロード含む)。
+      // 「WebGL context was lost.」というコンソール警告はFirefoxがPixiJS内部の
+      // 一時コンテキスト破棄に対して出す既知の無害なもの (pixijs issue #6494)。
+      canvas.addEventListener('webglcontextlost', (e) => {
+        e.preventDefault();
+        st._contextLost = true;
+        console.warn('[Live2D] 描画用のWebGLコンテキストが失われました。自動復旧を試みます…');
+      });
+      canvas.addEventListener('webglcontextrestored', () => {
+        st._contextLost = false;
+        console.info('[Live2D] WebGLコンテキストが復旧しました。');
+      });
       const stage = new PIXI.Container();
       st.renderer = renderer;
       st.stage = stage;
@@ -584,6 +669,7 @@
       if (typeof r.updateDrawableSkinId === 'function') {
         r.updateDrawableSkinId(st.target.drawableId, st.skinId);
       }
+      requestStageRedraw();
     }
 
     _autofit(st, target) {
