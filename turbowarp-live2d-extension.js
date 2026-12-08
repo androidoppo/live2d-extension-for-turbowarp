@@ -1,6 +1,6 @@
 /**
  * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
- * Version: 1.0.0
+ * Version: 1.0.1 (ZIP読込・サンプルURL・iPad対応を修正)
  *
  * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
  * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
@@ -45,9 +45,9 @@
     faceModel: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
   };
 
-  // 動作確認済みサンプルモデル (Cubism 4 / jsDelivr = CORS対応)
+  // 動作確認済みサンプルモデル (Live2D公式 CubismWebSamples / Cubism 4、jsDelivr = CORS対応)
   const SAMPLE_MODEL_URL =
-    'https://cdn.jsdelivr.net/gh/guansss/pixi-live2d-display@0.4.0/test/assets/haru/haru_greeter_t03.2048/haru_greeter_t03.model3.json';
+    'https://cdn.jsdelivr.net/gh/Live2D/CubismWebSamples@master/Samples/Resources/Haru/Haru.model3.json';
 
   const DEFAULT_QUALITY = 512;
   const QUALITY_OPTIONS = [256, 512, 768, 1024];
@@ -102,6 +102,55 @@
       el.onerror = () => reject(new Error('スクリプトの読み込みに失敗しました: ' + url));
       document.head.appendChild(el);
     });
+  }
+
+  // pixi-live2d-display 0.4.0 の ZipLoader は static メソッドが空実装のため、
+  // JSZip アダプタを実装する (公式 live2d-viewer-web と同一の構成)。
+  function installZipAdapter() {
+    const Z = window.PIXI && window.PIXI.live2d && window.PIXI.live2d.ZipLoader;
+    if (!Z || Z.__zipAdapterInstalled) return;
+    Z.__zipAdapterInstalled = true;
+    Z.zipReader = (data) => window.JSZip.loadAsync(data);
+    Z.readText = (jsZip, path) => {
+      const file = jsZip.file(path);
+      if (!file) throw new Error('Cannot find file in zip: ' + path);
+      return file.async('text');
+    };
+    Z.getFilePaths = (jsZip) => {
+      const paths = [];
+      jsZip.forEach((relativePath) => paths.push(relativePath));
+      return Promise.resolve(paths);
+    };
+    Z.getFiles = (jsZip, paths) =>
+      Promise.all(paths.map(async (path) => {
+        const fileName = path.slice(path.lastIndexOf('/') + 1);
+        const blob = await jsZip.file(path).async('blob');
+        // FileLoader が File の配列を要求するため、File でラップする
+        // (webkitRelativePath は ZipLoader.unzip が後から付与する)
+        return new File([blob], fileName);
+      }));
+    Z.releaseReader = () => {};
+  }
+
+  // よくあるエラーを日本語のヒント付きに変換する
+  function friendlyError(e) {
+    const msg = String((e && e.message) || e);
+    if (/network error/i.test(msg)) {
+      return 'ネットワークエラー。URL先がCORSを許可しているか (GitHub Pages・jsDelivr等)、オンラインか、URLが正しいか確認してください (file:// や http://localhost 形式のURLはブロックされます)';
+    }
+    if (/unknown settings format/i.test(msg)) {
+      return 'モデル形式を認識できません。Cubism 4/5 の .model3.json (またはそれを含むZIP) が指定されているか確認してください';
+    }
+    if (/is defined in settings, but doesn't exist/i.test(msg)) {
+      return '必要なファイルがありません。フォルダ構造を持つモデル (motions/ や expressions/ など) は、一式をZIPに圧縮して読み込んでください (' + msg + ')';
+    }
+    if (/cannot find this file from uploaded files/i.test(msg)) {
+      return 'model3.json が参照するファイルが選択されていません。全ファイルを同時に選択するか、ZIPを使用してください (' + msg + ')';
+    }
+    if (/settings file not found/i.test(msg)) {
+      return 'ZIP内に model3.json が見つかりません';
+    }
+    return msg;
   }
 
   let libsPromise = null;
@@ -582,18 +631,15 @@
     _createModel(source) {
       const Live2D = window.PIXI.live2d;
       const opts = { autoInteract: false };
-      if (typeof source === 'string') {
-        return Live2D.Live2DModel.from(source, opts);
-      }
-      // ZIP (File / Blob)
-      return Live2D.Live2DModel.from(source, opts).catch((e1) =>
-        Live2D.Live2DModel.from(new Live2D.ZipLoader(source), opts)
-      );
+      // 文字列URL / File配列 ([ZIPファイル] または [model3.json+一式]) を渡す。
+      // ※ File は必ず配列として渡すこと (plld 0.4.0 の仕様。単体のFileは「Unknown settings format」になる)
+      return Live2D.Live2DModel.from(source, opts);
     }
 
     async _loadFromSource(source, util, label) {
       try {
         await loadLibs();
+        installZipAdapter();
         const model = await this._createModel(source);
         model.autoUpdate = false; // 描画ループで手動更新する (仕様書 4.2)
 
@@ -633,33 +679,93 @@
         ensureLoop();
         console.info('[Live2D] モデルを読み込みました: ' + label);
       } catch (e) {
-        setLastError('モデルの読み込みに失敗しました (' + label + '): ' + (e && e.message));
+        setLastError('モデルの読み込みに失敗しました (' + label + '): ' + friendlyError(e));
       }
     }
 
-    _pickZipFile() {
+    _pickFiles() {
       return new Promise((resolve) => {
         const input = document.createElement('input');
         input.type = 'file';
-        input.accept = '.zip,application/zip';
+        input.multiple = true; // ZIP単体にも、モデル一式のまとめ選択にも対応 (iPad対応)
+        // acceptによる拡張子フィルタは付けない (iPadOSでZIPが選択できなくなるのを防ぐため)
         input.style.position = 'absolute';
         input.style.left = '-9999px';
+        let done = false;
+        const finish = (result) => {
+          if (done) return;
+          done = true;
+          try { input.remove(); } catch (e) { /* noop */ }
+          window.removeEventListener('focus', onMaybeClosed);
+          document.removeEventListener('pointerdown', onMaybeClosed);
+          resolve(result);
+        };
         input.addEventListener('change', () => {
-          const f = input.files && input.files[0];
-          try { input.remove(); } catch (e) { /* noop */ }
-          resolve(f || null);
+          finish(input.files && input.files.length ? Array.from(input.files) : null);
         });
-        input.addEventListener('cancel', () => {
-          try { input.remove(); } catch (e) { /* noop */ }
-          resolve(null);
-        });
+        input.addEventListener('cancel', () => finish(null));
+        // cancelイベント非対応環境 (旧Safari/iPadOS等) 向けのフォールバック:
+        // ダイアログが閉じても選択が確定していなければ取り消し扱いにする
+        const onMaybeClosed = () => {
+          setTimeout(() => {
+            if (!done && (!input.files || !input.files.length)) finish(null);
+          }, 400);
+        };
+        window.addEventListener('focus', onMaybeClosed);
+        document.addEventListener('pointerdown', onMaybeClosed);
         document.body.appendChild(input);
         try {
           input.click();
         } catch (e) {
-          resolve(null);
+          finish(null);
         }
       });
+    }
+
+    async _isZipFile(f) {
+      if (/\.zip$/i.test(f.name)) return true;
+      // 拡張子が無くても中身がZIP (先頭2バイト = 'PK') なら読み込めるようにする
+      try {
+        const head = new Uint8Array(await f.slice(0, 2).arrayBuffer());
+        return head[0] === 0x50 && head[1] === 0x4b;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    async _assignRelativePaths(files, settingsFile) {
+      // 複数ファイル選択時は webkitRelativePath が空のため、model3.json の参照パスを
+      // ファイル名 (basename) で照合して割り当てる。フラット配置のモデル向け。
+      try {
+        const json = JSON.parse(await settingsFile.text());
+        const refs = new Set();
+        const baseName = (p) => String(p).split('/').pop();
+        const walk = (o) => {
+          if (typeof o === 'string') {
+            if (/\.(moc3|moc|png|jpe?g|json|wav|mp3)$/i.test(o)) refs.add(o);
+          } else if (o && typeof o === 'object') {
+            for (const k in o) walk(o[k]);
+          }
+        };
+        walk(json);
+        const refByBase = new Map();
+        for (const r of refs) {
+          if (!refByBase.has(baseName(r))) refByBase.set(baseName(r), r);
+        }
+        const setPath = (f, v) => {
+          try {
+            Object.defineProperty(f, 'webkitRelativePath', { value: v, configurable: true });
+          } catch (e) { /* noop */ }
+        };
+        setPath(settingsFile, settingsFile.name);
+        for (const f of files) {
+          if (f === settingsFile) continue;
+          const ref = refByBase.get(f.name);
+          setPath(f, ref || f.name);
+        }
+      } catch (e) {
+        // 解析に失敗した場合はそのまま FileLoader に任せる
+      }
     }
 
     /* ---------- ブロック実装: モデル読み込み・表示 ---------- */
@@ -670,16 +776,60 @@
         setLastError(t('モデルURLが空です。', 'Model URL is empty.'));
         return;
       }
+      // 事前チェック: 「Network error」だけでは原因が分からないため、HTTPステータスを確認する
+      try {
+        const resp = await fetch(url, { method: 'HEAD', mode: 'cors' });
+        if (!resp.ok) {
+          setLastError('URLの取得に失敗しました (HTTP ' + resp.status + ')。URLが正しいか確認してください: ' + url);
+          return;
+        }
+      } catch (e) {
+        // HEAD非対応サーバーや一時的エラーの可能性があるため、このまま読み込みを試みる
+      }
       await this._loadFromSource(url, util, url);
     }
 
     async loadFile(args, util) {
-      const file = await this._pickZipFile();
-      if (!file) {
-        setLastError(t('ZIPファイルが選択されませんでした。', 'No ZIP file was selected.'));
+      const files = await this._pickFiles();
+      if (!files || !files.length) {
+        setLastError(t('ファイルが選択されませんでした。', 'No file was selected.'));
         return;
       }
-      await this._loadFromSource(file, util, file.name);
+      let source, label;
+      if (files.length === 1) {
+        const f = files[0];
+        if (/model3\.json$/i.test(f.name)) {
+          setLastError(
+            'model3.json 単体では読み込めません。モデル一式をZIPに圧縮して選択してください ' +
+            '(iPad/iPhoneでは「ファイル」Appでフォルダを長押し→圧縮 でZIPを作成できます)。'
+          );
+          return;
+        }
+        if (!(await this._isZipFile(f))) {
+          setLastError('ZIPファイル (.zip) を選択してください。選択されたファイル: ' + f.name);
+          return;
+        }
+        // 拡張子が .zip でないZIPは、名前を付け直して読み込ませる
+        source = /\.zip$/i.test(f.name)
+          ? [f]
+          : [new File([f], 'model.zip', { type: 'application/zip' })];
+        label = f.name;
+      } else {
+        // 複数選択: model3.json + 参照ファイル一式 (フラット配置のモデル向け)
+        const settingsFile = files.find((f) => /model3\.json$/i.test(f.name));
+        if (!settingsFile) {
+          setLastError(
+            '選択されたファイルの中に model3.json がありません。ZIPファイルを選ぶか、model3.json を含む一式をまとめて選択してください。'
+          );
+          return;
+        }
+        if (!files.some((f) => f.webkitRelativePath)) {
+          await this._assignRelativePaths(files, settingsFile);
+        }
+        source = files;
+        label = settingsFile.name + ' ほか' + (files.length - 1) + 'ファイル';
+      }
+      await this._loadFromSource(source, util, label);
     }
 
     autofit(args, util) {
