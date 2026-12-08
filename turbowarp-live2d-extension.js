@@ -1,6 +1,6 @@
 /**
  * TurboWarp Live2D 拡張機能 (非サンドボックス カスタム拡張機能)
- * Version: 1.1.0 (Core 5.1 互換修正・iPad で確実に開けるファイル選択ダイアログ)
+ * Version: 1.1.1 (BitmapSkin橋渡しの修正: WebGL canvasを2D canvasに変換してから渡す)
  *
  * 「TurboWarp用Live2Dカスタム拡張機能仕様書」の実装。
  * Live2D Cubism 4/5 モデル (.model3.json / .moc3) を
@@ -31,7 +31,7 @@
 
   /* ==================== 定数 ==================== */
 
-  const EXT_VERSION = '1.1.0';
+  const EXT_VERSION = '1.1.1';
 
   // 外部依存 (仕様書 第4.3節 / 第8.4節)。読み込み先は固定であり利用者入力では変更できない。
   const CDN_URLS = {
@@ -212,14 +212,18 @@
       st.renderer.render(st.stage);
 
       // 3. スプライトのコスチューム (BitmapSkin) へ反映
+      //    Scratchのレンダラーは2Dコンテキストを要求するため、WebGLのcanvasは直接渡せない。
+      //    一度2DコピーcanvasへdrawImageしてから渡す (WebGL canvasにgetContext('2d')するとnullになり
+      //    「can't access property "getImageData", e.getContext(...) is null」エラーになるため)。
       const r = Scratch.renderer;
       if (r && typeof st.skinId === 'number') {
+        blitToCopyCanvas(st);
         if (typeof r.updateBitmapSkin === 'function') {
-          r.updateBitmapSkin(st.skinId, st.canvas, 1, [st.size / 2, st.size / 2]);
+          r.updateBitmapSkin(st.skinId, st.copyCanvas, 1, [st.size / 2, st.size / 2]);
         } else {
           // フォールバック: skinを作り直す
           const old = st.skinId;
-          st.skinId = r.createBitmapSkin(st.canvas, 1, [st.size / 2, st.size / 2]);
+          st.skinId = r.createBitmapSkin(st.copyCanvas, 1, [st.size / 2, st.size / 2]);
           if (typeof r.destroySkin === 'function') r.destroySkin(old);
         }
         // コスチューム切替等で奪われた場合に備え、毎フレーム再割当てする
@@ -234,6 +238,21 @@
         setLastError('描画ループでエラーが発生しました: ' + (e && e.message));
       }
     }
+  }
+
+  // WebGL描画結果を2D canvasへ転写する (BitmapSkinに渡す用)
+  function blitToCopyCanvas(st) {
+    if (!st.copyCanvas) {
+      st.copyCanvas = document.createElement('canvas');
+      st.copyCtx = st.copyCanvas.getContext('2d');
+    }
+    if (st.copyCanvas.width !== st.size || st.copyCanvas.height !== st.size) {
+      st.copyCanvas.width = st.size;
+      st.copyCanvas.height = st.size;
+    }
+    const ctx = st.copyCtx;
+    ctx.clearRect(0, 0, st.size, st.size);
+    ctx.drawImage(st.canvas, 0, 0, st.size, st.size);
   }
 
   function destroyState(st) {
@@ -520,6 +539,8 @@
         antialias: true,
         autoDensity: false,
         resolution: 1,
+        // render直後に2D canvasへdrawImageするため、フレームバッファを保持させる
+        preserveDrawingBuffer: true,
       });
       const stage = new PIXI.Container();
       st.renderer = renderer;
@@ -556,7 +577,10 @@
     _attachSkin(st) {
       const r = Scratch.renderer;
       if (!r) throw new Error('レンダラーにアクセスできません');
-      st.skinId = r.createBitmapSkin(st.canvas, 1, [st.size / 2, st.size / 2]);
+      // WebGL canvasはそのまま渡せないため、2Dコピーcanvas経由で登録する
+      try { st.renderer.render(st.stage); } catch (e) { /* noop */ }
+      blitToCopyCanvas(st);
+      st.skinId = r.createBitmapSkin(st.copyCanvas, 1, [st.size / 2, st.size / 2]);
       if (typeof r.updateDrawableSkinId === 'function') {
         r.updateDrawableSkinId(st.target.drawableId, st.skinId);
       }
@@ -1037,7 +1061,9 @@
       try {
         if (typeof r.destroySkin === 'function') r.destroySkin(st.skinId);
       } catch (e) { /* noop */ }
-      st.skinId = r.createBitmapSkin(st.canvas, 1, [n / 2, n / 2]);
+      try { st.renderer.render(st.stage); } catch (e) { /* noop */ }
+      blitToCopyCanvas(st);
+      st.skinId = r.createBitmapSkin(st.copyCanvas, 1, [n / 2, n / 2]);
       if (typeof r.updateDrawableSkinId === 'function') {
         r.updateDrawableSkinId(st.target.drawableId, st.skinId);
       }
